@@ -89,8 +89,14 @@ const salePercent = (oldPrice, newPrice) => {
   return Math.round(((oldPrice - newPrice) / oldPrice) * 100)
 }
 
+// Samo proizvodi ove prodavnice: i ako u store-u zakasni odgovor druge prodavnice,
+// na strani se nikad ne vidi tuđa lista.
+const storeProducts = computed(() =>
+  (productStore.products || []).filter(p => p.store === storeId.value)
+)
+
 const filteredProducts = computed(() => {
-  let products = productStore.products || []
+  let products = storeProducts.value
 
   // Filter by category
   if (selectedCategory.value) {
@@ -130,7 +136,7 @@ const getProductImage = (product) => {
 }
 
 const featuredProducts = computed(() => {
-  return (productStore.products || []).filter(p => p.featured)
+  return storeProducts.value.filter(p => p.featured)
 })
 
 // Carousel slides (4 products per slide, 2 rows)
@@ -503,6 +509,10 @@ watch(filteredProducts, () => {
 // zahtev koji je vec u toku ne pokrece drugi.
 let refreshing = null
 let refreshingStore = null
+// Ucitavanje nije uspelo i nema cega da se prikaze (ili nema kategorija): umesto
+// laznog "Nema proizvoda" strana pokazuje poruku sa dugmetom za ponovni pokusaj.
+const loadError = ref(false)
+
 const refreshStoreData = ({ silent = false } = {}) => {
   const store = storeId.value
   if (!store) return Promise.resolve()
@@ -510,9 +520,24 @@ const refreshStoreData = ({ silent = false } = {}) => {
     selectedVariants.value = {}
     productQuantities.value = {}
     refreshingStore = store
+    loadError.value = false
     const current = (async () => {
-      await categoryStore.fetchCategories(store)
-      await productStore.fetchProducts(store, { silent })
+      // Oba zahteva kreću odmah (store prazni staru listu pri promeni prodavnice)
+      const results = await Promise.allSettled([
+        categoryStore.fetchCategories(store),
+        productStore.fetchProducts(store, { silent })
+      ])
+      // Zahtev za drugu prodavnicu je u medjuvremenu preuzeo stranu
+      if (store !== storeId.value) return
+      const failed = results.find(r => r.status === 'rejected')
+      if (failed) {
+        const hasProducts = storeProducts.value.length > 0
+        const hasCategories = categoryStore.currentStore === store && categoryStore.categories.length > 0
+        // Tiho osvezavanje koje padne ne brise prikazane (npr. prerenderovane) proizvode
+        loadError.value = !hasProducts || !hasCategories
+        console.error('Učitavanje prodavnice nije uspelo:', failed.reason)
+        return
+      }
       // Podkategorija koja je u medjuvremenu obrisana ne sme da ostane kao filter
       const category = categoryStore.categories.find(c => c.id === selectedCategory.value)
       if (selectedSubcategory.value && !category?.subcategories?.some(sub => sub.id === selectedSubcategory.value)) {
@@ -994,13 +1019,25 @@ onUnmounted(() => {
                     ? categoryStore.categories.find(c => c.id === selectedCategory)?.subcategories?.find(s => s.id === selectedSubcategory)?.name
                     : (selectedCategory ? categoryStore.categories.find(c => c.id === selectedCategory)?.name : 'Svi proizvodi') }}
                 </h2>
-                <p class="text-sm lg:text-base font-bold text-gray-600 bg-gray-100 px-3 py-1.5 rounded-lg">{{ filteredProducts.length }} proizvoda</p>
+                <p v-if="!loadError || filteredProducts.length > 0" class="text-sm lg:text-base font-bold text-gray-600 bg-gray-100 px-3 py-1.5 rounded-lg">{{ filteredProducts.length }} proizvoda</p>
               </div>
 
               <!-- Loading -->
               <div v-if="productStore.loading" class="text-center py-10">
                 <div class="inline-block animate-spin rounded-full h-8 w-8 border-b-2 border-[#1565c0]"></div>
                 <p class="text-sm text-gray-600 mt-2">Učitavanje proizvoda...</p>
+              </div>
+
+              <!-- Greska pri ucitavanju (nema proizvoda za prikaz) -->
+              <div v-else-if="loadError && filteredProducts.length === 0" class="text-center py-10" role="alert">
+                <span class="text-3xl text-gray-300 mb-3 block">⚠️</span>
+                <p class="text-xl text-gray-600 mb-4">Nije uspelo učitavanje, pokušajte ponovo</p>
+                <button
+                  @click="loadStoreData"
+                  class="mt-4 px-5 py-2 bg-[#1565c0] hover:bg-[#0d47a1] text-white rounded-lg text-lg font-semibold cursor-pointer"
+                >
+                  Pokušaj ponovo
+                </button>
               </div>
 
               <!-- Products Grid -->

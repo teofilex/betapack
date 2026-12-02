@@ -7,8 +7,26 @@ export const api = axios.create({
     baseURL: API_BASE_URL
 })
 
+// Javni GET zahtevi: bez timeout-a bi zahtev koji server nikad ne zavrsi ostavio
+// stranu na spinneru. Jedan automatski ponovni pokusaj pokriva kratke prekide
+// (restart servera, 502 sa proxy-ja) bez ikakvog dejstva kupca.
+const GET_TIMEOUT_MS = 15000
+const RETRY_DELAY_MS = 600
+
+const isRetryableGet = (error) => {
+    const config = error.config
+    if (!config || config._networkRetried) return false
+    if ((config.method || 'get').toLowerCase() !== 'get') return false
+    if (error.code === 'ERR_CANCELED') return false
+    // Bez odgovora (mreza, timeout) ili 5xx; 4xx se ne ponavlja
+    return !error.response || error.response.status >= 500
+}
+
 api.interceptors.request.use(
     (config) => {
+        if ((config.method || 'get').toLowerCase() === 'get' && !config.timeout) {
+            config.timeout = GET_TIMEOUT_MS
+        }
         const token = storage.get('access')
         if (token) {
             config.headers.Authorization = `Bearer ${token}`
@@ -36,6 +54,12 @@ const retryBezTokena = (request) => {
 api.interceptors.response.use(
     (response) => response,
     async (error) => {
+        if (isRetryableGet(error)) {
+            error.config._networkRetried = true
+            await new Promise((resolve) => setTimeout(resolve, RETRY_DELAY_MS))
+            return api.request(error.config)
+        }
+
         const originalRequest = error.config
         const isAuthRefresh = originalRequest?.url?.includes('/auth/refresh/')
         const isExpiredToken =

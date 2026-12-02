@@ -1,7 +1,8 @@
 import { defineStore } from 'pinia'
-import axios from 'axios'
+import { api } from '@/services/api'
 
-const API_URL = import.meta.env.VITE_API_BASE_URL || 'http://127.0.0.1:8000/api'
+// Brojac zahteva: odgovor se prima samo ako je za trenutnu prodavnicu i najnoviji zahtev
+let latestRequest = 0
 
 export const useCategoryStore = defineStore('categories', {
     state: () => ({
@@ -10,13 +11,21 @@ export const useCategoryStore = defineStore('categories', {
     }),
 
     actions: {
+        // Vraca true kad su kategorije upisane, false ako je zahtev u medjuvremenu zamenjen
+        // novijim (promena prodavnice). Greska se baca dalje; stare kategorije ostaju.
         async fetchCategories(store = 'steel') {
+            const request = ++latestRequest
+            if (this.currentStore !== store) this.categories = []
             this.currentStore = store
             try {
-                const r = await axios.get(`${API_URL}/categories/`, { params: { store } })
+                const r = await api.get('categories/', { params: { store } })
+                if (request !== latestRequest) return false
                 this.categories = r.data
+                return true
             } catch (e) {
+                if (request !== latestRequest) return false
                 console.error('Greška kategorije:', e)
+                throw e
             }
         },
 
