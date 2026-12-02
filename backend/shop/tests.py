@@ -222,3 +222,87 @@ class ProductCacheCommitTests(TransactionTestCase):
         product.save()
         second = self.client.get(url, HTTP_HOST='api.betapack.co.rs').json()
         self.assertEqual(second[0]['current_price'], '250.00')
+
+
+@override_settings(ALLOWED_HOSTS=['api.betapack.co.rs', 'testserver'])
+class OrderPollTests(TestCase):
+    """Admin obavestenja o porudzbinama: obican JSON odgovor, bez beskonacne SSE petlje."""
+
+    URL = '/api/orders/poll/'
+
+    @classmethod
+    def setUpTestData(cls):
+        from django.contrib.auth import get_user_model
+        User = get_user_model()
+        cls.admin = User.objects.create_user('admin', password='x', is_staff=True)
+        cls.user = User.objects.create_user('kupac', password='x')
+
+    def make_order(self, **kw):
+        from .models import Order
+        return Order.objects.create(
+            customer_name='Pera', customer_phone='0641234567', address='Ulica 1', city='Beograd', **kw
+        )
+
+    def get(self, **params):
+        return self.client.get(self.URL, params, HTTP_HOST='api.betapack.co.rs')
+
+    def test_requires_admin(self):
+        self.assertEqual(self.get().status_code, 401)
+        self.client.force_login(self.user)
+        self.assertIn(self.get().status_code, (401, 403))
+
+    def _admin_get(self, **params):
+        from rest_framework.test import APIClient
+        client = APIClient()
+        client.force_authenticate(self.admin)
+        return client.get(self.URL, params, HTTP_HOST='api.betapack.co.rs')
+
+    def test_returns_only_orders_after_given_id(self):
+        first = self.make_order()
+        second = self.make_order()
+        third = self.make_order()
+        data = self._admin_get(after=first.id).json()
+        self.assertEqual(data['new_order_ids'], [second.id, third.id])
+        self.assertEqual(data['latest_id'], third.id)
+        self.assertEqual(data['count'], 3)
+
+    def test_nothing_new_returns_empty_list(self):
+        order = self.make_order()
+        data = self._admin_get(after=order.id).json()
+        self.assertEqual(data['new_order_ids'], [])
+        self.assertEqual(data['latest_id'], order.id)
+
+    def test_without_after_only_reports_baseline(self):
+        # Prvi poziv nema "poslednji vidjeni id": nista se ne prijavljuje kao novo
+        order = self.make_order()
+        data = self._admin_get().json()
+        self.assertEqual(data['new_order_ids'], [])
+        self.assertEqual(data['latest_id'], order.id)
+
+    def test_empty_database(self):
+        data = self._admin_get().json()
+        self.assertEqual(data, {'latest_id': 0, 'count': 0, 'new_order_ids': []})
+
+    def test_bad_after_value_is_400(self):
+        self.assertEqual(self._admin_get(after='abc').status_code, 400)
+
+    def test_responds_immediately_and_is_not_streaming(self):
+        import time
+        self.make_order()
+        started = time.monotonic()
+        response = self._admin_get(after=0)
+        self.assertLess(time.monotonic() - started, 1)
+        self.assertFalse(response.streaming)
+        self.assertEqual(response['Content-Type'], 'application/json')
+
+    def test_old_sse_url_returns_immediately_without_token(self):
+        import time
+        started = time.monotonic()
+        response = self.client.get('/api/orders/notifications/', HTTP_HOST='api.betapack.co.rs')
+        self.assertLess(time.monotonic() - started, 1)
+        self.assertEqual(response.status_code, 200)
+        self.assertFalse(response.streaming)
+        self.assertEqual(response['Content-Type'], 'text/event-stream')
+        # Dugo "retry": stara otvorena kartica se ne vraca u petlju ponovnog povezivanja
+        self.assertIn(b'retry:', response.content)
+        self.assertNotIn(b'data:', response.content)

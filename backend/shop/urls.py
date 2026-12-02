@@ -27,6 +27,7 @@ router.register('scraped-products', ScrapedProductViewSet, basename='scraped-pro
 
 urlpatterns = [
     path('auth/user/', current_user, name='current_user'),
+    path('orders/poll/', views.order_notifications_poll, name='order-poll'),
     path('orders/notifications/', views.order_notifications_stream, name='order-notifications'),
     path('contact/', contact_message, name='contact-message'),
     path('', include(router.urls)),

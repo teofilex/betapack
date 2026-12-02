@@ -4,6 +4,7 @@ from rest_framework.permissions import IsAuthenticated, IsAdminUser
 from rest_framework.response import Response
 from rest_framework.throttling import AnonRateThrottle
 from django.core.mail import send_mail
+from django.http import HttpResponse
 from django.conf import settings
 from django.core.cache import caches
 from django.template.loader import render_to_string
@@ -365,73 +366,50 @@ Stavke:
         )
 
 
-# SSE endpoint za real-time notifikacije o novim orderima
-from django.http import StreamingHttpResponse
-import json
-import time
+# Obavestenja o novim porudzbinama za admin panel. Ranije je ovo bio SSE tok sa
+# beskonacnom petljom: svaka otvorena admin kartica trajno zauzimala nit gunicorn-a,
+# pa su ostali zahtevi (proizvodi, kategorije) cekali i padali. Sada admin na ~30 s
+# pita "ima li nesto posle id-ja X", dobije JSON odmah i veza se zatvara.
+MAX_POLL_ORDER_IDS = 50
+
+
+@api_view(['GET'])
+@permission_classes([IsAdminUser])
+@throttle_classes([])  # samo osoblje; 2 poziva u minuti po otvorenoj kartici
+def order_notifications_poll(request):
+    """
+    Vraca id-jeve porudzbina novijih od ?after=<id> (poslednji id koji je admin video).
+    Bez ?after samo vraca latest_id kao polaznu tacku, bez "novih" porudzbina.
+    """
+    after = request.query_params.get('after')
+    if after is not None:
+        try:
+            after = int(after)
+        except ValueError:
+            return Response({'error': 'after mora biti ceo broj'}, status=status.HTTP_400_BAD_REQUEST)
+
+    latest_id = Order.objects.aggregate(m=models.Max('id'))['m'] or 0
+    new_ids = []
+    if after is not None and latest_id > after:
+        new_ids = list(
+            Order.objects.filter(id__gt=after).order_by('id').values_list('id', flat=True)[:MAX_POLL_ORDER_IDS]
+        )
+
+    return Response({
+        'latest_id': latest_id,
+        'count': Order.objects.count(),
+        'new_order_ids': new_ids,
+    })
+
 
 def order_notifications_stream(request):
-    """Server-Sent Events stream za notifikacije o novim orderima"""
-    from rest_framework_simplejwt.authentication import JWTAuthentication
-    from rest_framework_simplejwt.tokens import UntypedToken
-    from rest_framework_simplejwt.exceptions import InvalidToken, TokenError
-    from django.contrib.auth import get_user_model
-    
-    User = get_user_model()
-    
-    # Proveri autentifikaciju preko query parametra (token)
-    token = request.GET.get('token')
-    if not token:
-        return StreamingHttpResponse('Unauthorized', status=401)
-    
-    try:
-        # Validiraj token
-        UntypedToken(token)
-        from rest_framework_simplejwt.state import token_backend
-        decoded_data = token_backend.decode(token, verify=True)
-        user_id = decoded_data.get('user_id')
-        user = User.objects.get(id=user_id)
-        
-        if not user or not user.is_staff:
-            return StreamingHttpResponse('Unauthorized', status=401)
-    except (InvalidToken, TokenError, User.DoesNotExist) as e:
-        return StreamingHttpResponse('Unauthorized', status=401)
-    
-    def event_stream():
-        last_order_id = None
-        
-        # Prvo pošalji trenutni broj ordera
-        current_count = Order.objects.count()
-        yield f"data: {json.dumps({'type': 'init', 'count': current_count})}\n\n"
-        
-        while True:
-            try:
-                # Proveri da li ima novih ordera
-                if last_order_id:
-                    new_orders = Order.objects.filter(id__gt=last_order_id).order_by('-id')
-                else:
-                    # Prvi put - uzmi poslednji order
-                    last_order = Order.objects.order_by('-id').first()
-                    if last_order:
-                        last_order_id = last_order.id
-                    new_orders = []
-                
-                if new_orders.exists():
-                    for order in new_orders:
-                        yield f"data: {json.dumps({'type': 'new_order', 'order_id': order.id})}\n\n"
-                        last_order_id = order.id
-                
-                # Heartbeat svakih 5 sekundi
-                yield f": heartbeat\n\n"
-                time.sleep(5)
-                
-            except Exception as e:
-                yield f"data: {json.dumps({'type': 'error', 'message': str(e)})}\n\n"
-                time.sleep(5)
-    
-    response = StreamingHttpResponse(event_stream(), content_type='text/event-stream')
+    """
+    Stari SSE URL. Stare otvorene admin kartice ga i dalje zovu, pa mora odmah da se
+    zavrsi (bez petlje). "retry" je 1 sat: kartica se ne vraca u brzo ponovno povezivanje,
+    a bez "data" polja nista se ne prikazuje. Ne trazi token.
+    """
+    response = HttpResponse('retry: 3600000\n\n', content_type='text/event-stream')
     response['Cache-Control'] = 'no-cache'
-    response['X-Accel-Buffering'] = 'no'
     return response
 
 
