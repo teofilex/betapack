@@ -1,7 +1,6 @@
 <script setup>
 import { ref, computed, onMounted, onUnmounted, watch } from 'vue'
 import { useOrderStore } from '../store/orders'
-import { useAuthStore } from '@/store/auth'
 import ConfirmModal from '@/components/ConfirmModal.vue'
 import { api } from '@/services/api'
 import { getStoreById } from '@/config/stores'
@@ -133,8 +132,54 @@ const refreshOrders = async () => {
   emit('update-count')
 }
 
-// Server-Sent Events za real-time notifikacije
-let eventSource = null
+// Obavestenja o novim porudzbinama: polling na 30 s, samo dok je kartica vidljiva.
+// (Ranije SSE: svaka otvorena kartica drzala je nit servera zauzetom.)
+const POLL_INTERVAL_MS = 30000
+let pollTimer = null
+let pollInFlight = false
+let lastSeenOrderId = 0
+
+const maxOrderId = () => orderStore.list.reduce((m, o) => Math.max(m, o.id), 0)
+
+const pollOrders = async () => {
+  if (pollInFlight) return
+  pollInFlight = true
+  try {
+    const { data } = await api.get('orders/poll/', { params: { after: lastSeenOrderId } })
+    if (data.new_order_ids.length > 0) {
+      // Nova porudzbina - osvezi listu
+      await refreshOrders()
+    }
+    lastSeenOrderId = Math.max(lastSeenOrderId, data.latest_id)
+  } catch (e) {
+    // Prolazna greska mreze/servera: sledeci poziv za 30 s
+    console.warn('Provera novih porudzbina nije uspela:', e?.message)
+  } finally {
+    pollInFlight = false
+  }
+}
+
+const startPolling = () => {
+  stopPolling()
+  pollTimer = setInterval(pollOrders, POLL_INTERVAL_MS)
+}
+
+const stopPolling = () => {
+  if (pollTimer) {
+    clearInterval(pollTimer)
+    pollTimer = null
+  }
+}
+
+const handleVisibilityChange = () => {
+  if (document.visibilityState === 'visible') {
+    // Povratak u karticu: odmah jedan poziv, pa nastavi na 30 s
+    pollOrders()
+    startPolling()
+  } else {
+    stopPolling()
+  }
+}
 
 // Funkcija za zatvaranje dropdown-a pri kliku van njega
 const handleClickOutside = (event) => {
@@ -144,95 +189,31 @@ const handleClickOutside = (event) => {
   }
 }
 
-// onMounted → fetch i osveži brojač, pokreni SSE
+// onMounted → fetch i osveži brojač, pokreni polling
 onMounted(async () => {
   await refreshOrders()
-  startSSE()
-  
-  // Osveži kada se tab vrati u fokus
+  lastSeenOrderId = maxOrderId()
+
   if (typeof window !== 'undefined') {
-    document.addEventListener('visibilitychange', async () => {
-      if (document.visibilityState === 'visible' && !orderStore.loading) {
-        await refreshOrders()
-        // Restartuj SSE ako je zatvoren
-        if (!eventSource || eventSource.readyState === EventSource.CLOSED) {
-          startSSE()
-        }
-      }
-    })
-    
+    if (document.visibilityState === 'visible') {
+      startPolling()
+    }
+    document.addEventListener('visibilitychange', handleVisibilityChange)
+
     // Dodaj event listener za zatvaranje dropdown-a
     document.addEventListener('click', handleClickOutside)
   }
 })
 
-// onUnmounted → zatvori SSE
+// onUnmounted → zaustavi polling
 onUnmounted(() => {
-  if (eventSource) {
-    eventSource.close()
-    eventSource = null
-  }
-  
-  // Ukloni event listener za zatvaranje dropdown-a
+  stopPolling()
+
   if (typeof window !== 'undefined') {
+    document.removeEventListener('visibilitychange', handleVisibilityChange)
     document.removeEventListener('click', handleClickOutside)
   }
 })
-
-// SSE funkcija za real-time notifikacije
-const startSSE = () => {
-  const authStore = useAuthStore()
-  
-  if (!authStore.accessToken) {
-    return
-  }
-  
-  // Zatvori postojeći SSE ako postoji
-  if (eventSource) {
-    eventSource.close()
-  }
-
-  // Kreiraj SSE konekciju sa tokenom u query parametru
-  const baseURL = api.defaults.baseURL || 'http://127.0.0.1:8000/api'
-  
-  eventSource = new EventSource(`${baseURL}/orders/notifications/?token=${authStore.accessToken}`)
-  
-  eventSource.onmessage = async (event) => {
-    try {
-      // Heartbeat poruke se ignorišu
-      if (event.data.startsWith(':')) {
-        return
-      }
-      
-      const data = JSON.parse(event.data)
-      
-      if (data.type === 'new_order') {
-        // Nova porudžbina - osveži listu
-        await refreshOrders()
-      } else if (data.type === 'init') {
-        // Inicijalizacija - proveri da li ima novih ordera
-        if (data.count > orderStore.list.length) {
-          await refreshOrders()
-        }
-      }
-    } catch (e) {
-      // Ignoriši parse greške za heartbeat
-      if (!event.data.startsWith(':')) {
-        console.error('SSE parse error:', e)
-      }
-    }
-  }
-  
-  eventSource.onerror = (error) => {
-    console.error('SSE connection error:', error)
-    // Pokušaj ponovo nakon 5 sekundi
-    setTimeout(() => {
-      if (eventSource && eventSource.readyState === EventSource.CLOSED) {
-        startSSE()
-      }
-    }, 5000)
-  }
-}
 </script>
 
 
