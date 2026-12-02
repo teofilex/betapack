@@ -173,8 +173,13 @@ const stopPolling = () => {
 
 const handleVisibilityChange = () => {
   if (document.visibilityState === 'visible') {
-    // Povratak u karticu: odmah jedan poziv, pa nastavi na 30 s
-    pollOrders()
+    // Povratak u karticu: odmah osvezi celu listu (vidi i promene statusa iz druge
+    // kartice), pa nastavi polling na 30 s
+    if (!orderStore.loading) {
+      refreshOrders().then(() => {
+        lastSeenOrderId = Math.max(lastSeenOrderId, maxOrderId())
+      }).catch((e) => console.warn('Osvezavanje porudzbina nije uspelo:', e?.message))
+    }
     startPolling()
   } else {
     stopPolling()
